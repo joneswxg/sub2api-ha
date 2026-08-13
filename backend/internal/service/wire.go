@@ -574,12 +574,8 @@ func ProvideBackupService(
 	encryptor SecretEncryptor,
 	storeFactory BackupObjectStoreFactory,
 	dumper DBDumper,
-	lockCache LeaderLockCache,
-	db *sql.DB,
 ) *BackupService {
-	svc := NewBackupService(settingRepo, cfg, encryptor, storeFactory, dumper)
-	svc.SetLeaderLock(lockCache, db)
-	return svc
+	return NewBackupService(settingRepo, cfg, encryptor, storeFactory, dumper)
 }
 
 // ProvideOpsService constructs OpsService and wires the SettingService-backed quota
@@ -801,7 +797,6 @@ var ProviderSet = wire.NewSet(
 	ProvideScheduledTestRunnerService,
 	NewGroupCapacityService,
 	NewChannelService,
-	wire.Bind(new(ChannelCacheInvalidator), new(*ChannelService)),
 	NewModelPricingResolver,
 	NewContentModerationService,
 	NewAffiliateService,
