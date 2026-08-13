@@ -205,6 +205,34 @@ func TestUsageRecordWorkerPool_SubmitAfterStop(t *testing.T) {
 	require.GreaterOrEqual(t, pool.Stats().DroppedPoolStopped, uint64(1))
 }
 
+func TestUsageRecordWorkerPool_StopContextHonorsDeadline(t *testing.T) {
+	pool := NewUsageRecordWorkerPoolWithOptions(UsageRecordWorkerPoolOptions{
+		WorkerCount:           1,
+		QueueSize:             1,
+		TaskTimeout:           time.Second,
+		OverflowPolicy:        config.UsageRecordOverflowPolicyDrop,
+		OverflowSamplePercent: 0,
+		AutoScaleEnabled:      false,
+	})
+	pool.Start()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	require.Equal(t, UsageRecordSubmitModeEnqueued, pool.Submit(func(context.Context) {
+		close(started)
+		<-release
+	}))
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, pool.StopContext(ctx), context.DeadlineExceeded)
+
+	close(release)
+	require.Eventually(t, func() bool {
+		return pool.StopContext(context.Background()) == nil
+	}, time.Second, 10*time.Millisecond)
+}
+
 func TestUsageRecordWorkerPool_AutoScaleUpAndDown(t *testing.T) {
 	pool := NewUsageRecordWorkerPoolWithOptions(UsageRecordWorkerPoolOptions{
 		WorkerCount:           2,

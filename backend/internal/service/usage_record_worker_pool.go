@@ -114,6 +114,7 @@ type UsageRecordWorkerPool struct {
 	lastScaleNanos        atomic.Int64
 	autoScaleCancel       context.CancelFunc
 	lifecycleWg           sync.WaitGroup
+	stopDone              chan struct{}
 	startOnce             sync.Once
 	stopOnce              sync.Once
 	stopped               atomic.Bool
@@ -229,17 +230,31 @@ func (p *UsageRecordWorkerPool) Stats() UsageRecordWorkerPoolStats {
 
 // Stop 停止池并等待队列任务完成。
 func (p *UsageRecordWorkerPool) Stop() {
+	_ = p.StopContext(context.Background())
+}
+
+func (p *UsageRecordWorkerPool) StopContext(ctx context.Context) error {
 	if p == nil || p.pool == nil {
-		return
+		return nil
 	}
 	p.stopOnce.Do(func() {
 		p.stopped.Store(true)
 		if p.autoScaleCancel != nil {
 			p.autoScaleCancel()
 		}
-		p.lifecycleWg.Wait()
-		p.pool.StopAndWait()
+		p.stopDone = make(chan struct{})
+		go func() {
+			p.lifecycleWg.Wait()
+			p.pool.StopAndWait()
+			close(p.stopDone)
+		}()
 	})
+	select {
+	case <-p.stopDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (p *UsageRecordWorkerPool) startAutoScaler() {

@@ -9,6 +9,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/health"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/runtime"
@@ -23,6 +24,7 @@ import (
 
 type Application struct {
 	Lifecycle *runtime.Lifecycle
+	Health    *health.Manager
 	Cleanup   func()
 }
 
@@ -49,6 +51,7 @@ func initializeSchedulerApplication(buildInfo handler.BuildInfo) (*Application, 
 var infrastructureProviderSet = wire.NewSet(
 	config.ProviderSet,
 	repository.ProviderSet,
+	health.ProvideManager,
 	provideCleanup,
 )
 
@@ -64,7 +67,7 @@ var allApplicationProviderSet = wire.NewSet(
 	provideServiceBuildInfo,
 	provideAllLifecycle,
 	newHTTPServerComponent,
-	wire.Struct(new(Application), "Lifecycle", "Cleanup"),
+	wire.Struct(new(Application), "Lifecycle", "Health", "Cleanup"),
 )
 
 var apiApplicationProviderSet = wire.NewSet(
@@ -79,7 +82,7 @@ var apiApplicationProviderSet = wire.NewSet(
 	provideServiceBuildInfo,
 	provideAPILifecycle,
 	newHTTPServerComponent,
-	wire.Struct(new(Application), "Lifecycle", "Cleanup"),
+	wire.Struct(new(Application), "Lifecycle", "Health", "Cleanup"),
 )
 
 var workerApplicationProviderSet = wire.NewSet(
@@ -87,8 +90,9 @@ var workerApplicationProviderSet = wire.NewSet(
 	service.ProviderSet,
 	securityaudit.ProviderSet,
 	providePrivacyClientFactory,
+	provideWorkerInternalHealthComponent,
 	provideWorkerLifecycle,
-	wire.Struct(new(Application), "Lifecycle", "Cleanup"),
+	wire.Struct(new(Application), "Lifecycle", "Health", "Cleanup"),
 )
 
 var schedulerApplicationProviderSet = wire.NewSet(
@@ -97,8 +101,9 @@ var schedulerApplicationProviderSet = wire.NewSet(
 	payment.ProviderSet,
 	providePrivacyClientFactory,
 	provideServiceBuildInfo,
+	provideSchedulerInternalHealthComponent,
 	provideSchedulerLifecycle,
-	wire.Struct(new(Application), "Lifecycle", "Cleanup"),
+	wire.Struct(new(Application), "Lifecycle", "Health", "Cleanup"),
 )
 
 func providePrivacyClientFactory() service.PrivacyClientFactory {

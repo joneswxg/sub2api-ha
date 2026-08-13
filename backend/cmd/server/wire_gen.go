@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	"github.com/Wei-Shaw/sub2api/internal/health"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/runtime"
@@ -313,7 +314,8 @@ func initializeAllApplication(buildInfo handler.BuildInfo) (*Application, error)
 	apiKeyAuthMiddleware := middleware.NewAPIKeyAuthMiddleware(apiKeyService, subscriptionService, configConfig)
 	auditLogMiddleware := middleware.NewAuditLogMiddleware(auditLogService)
 	stepUpAuthMiddleware := middleware.NewStepUpAuthMiddleware(totpService, userService, settingService)
-	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient)
+	manager := health.ProvideManager(db, redisClient)
+	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient, manager)
 	httpServer := server.ProvideHTTPServer(configConfig, engine)
 	component := newHTTPServerComponent(httpServer)
 	opsIngressRejectAggregator := service.ProvideOpsIngressRejectAggregator(opsRepository, opsService)
@@ -340,6 +342,7 @@ func initializeAllApplication(buildInfo handler.BuildInfo) (*Application, error)
 	v := provideCleanup(client, redisClient)
 	application := &Application{
 		Lifecycle: lifecycle,
+		Health:    manager,
 		Cleanup:   v,
 	}
 	return application, nil
@@ -632,7 +635,8 @@ func initializeAPIApplication(buildInfo handler.BuildInfo) (*Application, error)
 	apiKeyAuthMiddleware := middleware.NewAPIKeyAuthMiddleware(apiKeyService, subscriptionService, configConfig)
 	auditLogMiddleware := middleware.NewAuditLogMiddleware(auditLogService)
 	stepUpAuthMiddleware := middleware.NewStepUpAuthMiddleware(totpService, userService, settingService)
-	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient)
+	manager := health.ProvideManager(db, redisClient)
+	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient, manager)
 	httpServer := server.ProvideHTTPServer(configConfig, engine)
 	component := newHTTPServerComponent(httpServer)
 	opsIngressRejectAggregator := service.ProvideOpsIngressRejectAggregator(opsRepository, opsService)
@@ -643,6 +647,7 @@ func initializeAPIApplication(buildInfo handler.BuildInfo) (*Application, error)
 	v := provideCleanup(client, redisClient)
 	application := &Application{
 		Lifecycle: lifecycle,
+		Health:    manager,
 		Cleanup:   v,
 	}
 	return application, nil
@@ -653,10 +658,6 @@ var (
 )
 
 func initializeWorkerApplication(buildInfo handler.BuildInfo) (*Application, error) {
-	timingWheelService, err := service.ProvideTimingWheelService()
-	if err != nil {
-		return nil, err
-	}
 	configConfig, err := config.ProvideConfig()
 	if err != nil {
 		return nil, err
@@ -670,8 +671,14 @@ func initializeWorkerApplication(buildInfo handler.BuildInfo) (*Application, err
 	if err != nil {
 		return nil, err
 	}
-	authCacheInvalidationOutboxRepository := repository.NewAuthCacheInvalidationOutboxRepository(db)
 	redisClient := repository.ProvideRedis(configConfig)
+	manager := health.ProvideManager(db, redisClient)
+	component := provideWorkerInternalHealthComponent(configConfig, manager)
+	timingWheelService, err := service.ProvideTimingWheelService()
+	if err != nil {
+		return nil, err
+	}
+	authCacheInvalidationOutboxRepository := repository.NewAuthCacheInvalidationOutboxRepository(db)
 	apiKeyCache := repository.NewAPIKeyCache(redisClient)
 	apiKeyRepository := repository.NewAPIKeyRepository(client, db)
 	userRepository := repository.NewUserRepository(client, db)
@@ -717,13 +724,14 @@ func initializeWorkerApplication(buildInfo handler.BuildInfo) (*Application, err
 	idempotencyRepository := repository.NewIdempotencyRepository(client, db)
 	idempotencyCleanupService := service.ProvideIdempotencyCleanupService(idempotencyRepository, configConfig)
 	userPlatformQuotaUsageFlusher := service.ProvideUserPlatformQuotaUsageFlusher(configConfig, billingCache, serviceUserPlatformQuotaRepository, timingWheelService)
-	lifecycle, err := provideWorkerLifecycle(timingWheelService, authCacheInvalidationWorker, batchImageCleanupService, batchImageWorkerRuntime, promptService, idempotencyCleanupService, userPlatformQuotaUsageFlusher)
+	lifecycle, err := provideWorkerLifecycle(component, timingWheelService, authCacheInvalidationWorker, batchImageCleanupService, batchImageWorkerRuntime, promptService, idempotencyCleanupService, userPlatformQuotaUsageFlusher)
 	if err != nil {
 		return nil, err
 	}
 	v := provideCleanup(client, redisClient)
 	application := &Application{
 		Lifecycle: lifecycle,
+		Health:    manager,
 		Cleanup:   v,
 	}
 	return application, nil
@@ -734,10 +742,6 @@ var (
 )
 
 func initializeSchedulerApplication(buildInfo handler.BuildInfo) (*Application, error) {
-	timingWheelService, err := service.ProvideTimingWheelService()
-	if err != nil {
-		return nil, err
-	}
 	configConfig, err := config.ProvideConfig()
 	if err != nil {
 		return nil, err
@@ -748,6 +752,13 @@ func initializeSchedulerApplication(buildInfo handler.BuildInfo) (*Application, 
 		return nil, err
 	}
 	db, err := repository.ProvideSQLDB(client)
+	if err != nil {
+		return nil, err
+	}
+	redisClient := repository.ProvideRedis(configConfig)
+	manager := health.ProvideManager(db, redisClient)
+	component := provideSchedulerInternalHealthComponent(configConfig, manager)
+	timingWheelService, err := service.ProvideTimingWheelService()
 	if err != nil {
 		return nil, err
 	}
@@ -763,7 +774,6 @@ func initializeSchedulerApplication(buildInfo handler.BuildInfo) (*Application, 
 	geminiOAuthService := service.NewGeminiOAuthService(proxyRepository, geminiOAuthClient, geminiCliCodeAssistClient, driveClient, configConfig)
 	antigravityOAuthService := service.NewAntigravityOAuthService(proxyRepository)
 	grokOAuthClient := repository.NewGrokOAuthClient()
-	redisClient := repository.ProvideRedis(configConfig)
 	grokOAuthService := service.ProvideGrokOAuthService(proxyRepository, grokOAuthClient, configConfig, redisClient)
 	pricingRemoteClient := repository.ProvidePricingRemoteClient(configConfig)
 	pricingService := service.ProvidePricingService(configConfig, pricingRemoteClient)
@@ -885,13 +895,14 @@ func initializeSchedulerApplication(buildInfo handler.BuildInfo) (*Application, 
 	channelMonitorV2Aggregator := service.ProvideChannelMonitorV2Aggregator(channelMonitorV2Repository, db, settingService)
 	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, accountTestService, settingService, leaderLockCache, db)
 	ollamaCloudUsageService := service.ProvideOllamaCloudUsageService(accountRepository, httpUpstream, settingService, secretEncryptor, configConfig, leaderLockCache, db)
-	lifecycle, err := provideSchedulerLifecycle(timingWheelService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, pricingService, tokenRefreshService, schedulerSnapshotService, dashboardAggregationService, usageCleanupService, accountExpiryService, openAICodexVersionSyncService, proxyExpiryService, subscriptionExpiryService, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, scheduledTestRunnerService, opsScheduledReportService, backupService, paymentOrderExpiryService, channelMonitorRunner, channelMonitorV2Aggregator, upstreamBillingProbeService, ollamaCloudUsageService)
+	lifecycle, err := provideSchedulerLifecycle(component, timingWheelService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, pricingService, tokenRefreshService, schedulerSnapshotService, dashboardAggregationService, usageCleanupService, accountExpiryService, openAICodexVersionSyncService, proxyExpiryService, subscriptionExpiryService, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, scheduledTestRunnerService, opsScheduledReportService, backupService, paymentOrderExpiryService, channelMonitorRunner, channelMonitorV2Aggregator, upstreamBillingProbeService, ollamaCloudUsageService)
 	if err != nil {
 		return nil, err
 	}
 	v := provideCleanup(client, redisClient)
 	application := &Application{
 		Lifecycle: lifecycle,
+		Health:    manager,
 		Cleanup:   v,
 	}
 	return application, nil
@@ -905,34 +916,37 @@ var (
 
 type Application struct {
 	Lifecycle *runtime.Lifecycle
+	Health    *health.Manager
 	Cleanup   func()
 }
 
-var infrastructureProviderSet = wire.NewSet(config.ProviderSet, repository.ProviderSet, provideCleanup)
+var infrastructureProviderSet = wire.NewSet(config.ProviderSet, repository.ProviderSet, health.ProvideManager, provideCleanup)
 
 var allApplicationProviderSet = wire.NewSet(
 	infrastructureProviderSet, service.ProviderSet, securityaudit.ProviderSet, payment.ProviderSet, middleware.ProviderSet, handler.ProviderSet, server.ProviderSet, providePrivacyClientFactory,
 	provideServiceBuildInfo,
 	provideAllLifecycle,
-	newHTTPServerComponent, wire.Struct(new(Application), "Lifecycle", "Cleanup"),
+	newHTTPServerComponent, wire.Struct(new(Application), "Lifecycle", "Health", "Cleanup"),
 )
 
 var apiApplicationProviderSet = wire.NewSet(
 	infrastructureProviderSet, service.ProviderSet, securityaudit.ProviderSet, payment.ProviderSet, middleware.ProviderSet, handler.ProviderSet, server.ProviderSet, providePrivacyClientFactory,
 	provideServiceBuildInfo,
 	provideAPILifecycle,
-	newHTTPServerComponent, wire.Struct(new(Application), "Lifecycle", "Cleanup"),
+	newHTTPServerComponent, wire.Struct(new(Application), "Lifecycle", "Health", "Cleanup"),
 )
 
 var workerApplicationProviderSet = wire.NewSet(
 	infrastructureProviderSet, service.ProviderSet, securityaudit.ProviderSet, providePrivacyClientFactory,
-	provideWorkerLifecycle, wire.Struct(new(Application), "Lifecycle", "Cleanup"),
+	provideWorkerInternalHealthComponent,
+	provideWorkerLifecycle, wire.Struct(new(Application), "Lifecycle", "Health", "Cleanup"),
 )
 
 var schedulerApplicationProviderSet = wire.NewSet(
 	infrastructureProviderSet, service.ProviderSet, payment.ProviderSet, providePrivacyClientFactory,
 	provideServiceBuildInfo,
-	provideSchedulerLifecycle, wire.Struct(new(Application), "Lifecycle", "Cleanup"),
+	provideSchedulerInternalHealthComponent,
+	provideSchedulerLifecycle, wire.Struct(new(Application), "Lifecycle", "Health", "Cleanup"),
 )
 
 func providePrivacyClientFactory() service.PrivacyClientFactory {

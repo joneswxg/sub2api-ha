@@ -119,7 +119,12 @@ func provideAllLifecycle(
 		component("audit-log", []runtime.Role{runtime.RoleAPI}, auditLog.Start, auditLog.Stop),
 		component("email-queue", []runtime.Role{runtime.RoleAPI}, emailQueue.Start, emailQueue.Stop),
 		component("billing-cache-writers", []runtime.Role{runtime.RoleAPI}, billingCache.Start, billingCache.Stop),
-		component("usage-record-worker-pool", []runtime.Role{runtime.RoleAPI}, usageRecordWorkerPool.Start, usageRecordWorkerPool.Stop),
+		{
+			Name:  "usage-record-worker-pool",
+			Roles: []runtime.Role{runtime.RoleAPI},
+			Start: func(context.Context) error { usageRecordWorkerPool.Start(); return nil },
+			Stop:  usageRecordWorkerPool.StopContext,
+		},
 		component("subscription-runtime", []runtime.Role{runtime.RoleAPI}, func() { subscriptionService.Start(context.Background()) }, subscriptionService.Stop),
 		{
 			Name:  "content-moderation-runtime",
@@ -271,7 +276,12 @@ func provideAPILifecycle(
 		component("audit-log", auditLog.Start, auditLog.Stop),
 		component("email-queue", emailQueue.Start, emailQueue.Stop),
 		component("billing-cache-writers", billingCache.Start, billingCache.Stop),
-		component("usage-record-worker-pool", usageRecordWorkerPool.Start, usageRecordWorkerPool.Stop),
+		{
+			Name:  "usage-record-worker-pool",
+			Roles: []runtime.Role{runtime.RoleAPI},
+			Start: func(context.Context) error { usageRecordWorkerPool.Start(); return nil },
+			Stop:  usageRecordWorkerPool.StopContext,
+		},
 		component("subscription-runtime", func() { subscriptionService.Start(context.Background()) }, subscriptionService.Stop),
 		{
 			Name:  "content-moderation-runtime",
@@ -307,6 +317,7 @@ func provideAPILifecycle(
 }
 
 func provideWorkerLifecycle(
+	internalHealthComponent runtime.Component,
 	timingWheel *service.TimingWheelService,
 	authCacheInvalidationWorker *service.AuthCacheInvalidationWorker,
 	batchImageCleanup *service.BatchImageCleanupService,
@@ -352,11 +363,13 @@ func provideWorkerLifecycle(
 		},
 		component("idempotency-cleanup", idempotencyCleanup.Start, idempotencyCleanup.Stop),
 		component("quota-flusher", quotaFlusher.Start, quotaFlusher.Stop),
+		internalHealthComponent,
 	}
 	return newRoleLifecycle(runtime.RoleWorker, manifest)
 }
 
 func provideSchedulerLifecycle(
+	internalHealthComponent runtime.Component,
 	timingWheel *service.TimingWheelService,
 	oauthService *service.OAuthService,
 	openAIOAuthService *service.OpenAIOAuthService,
@@ -437,6 +450,7 @@ func provideSchedulerLifecycle(
 		component("channel-monitor-v2", channelMonitorV2.Start, channelMonitorV2.Stop),
 		component("upstream-billing-probe", upstreamBillingProbe.Start, upstreamBillingProbe.Stop),
 		component("ollama-cloud-usage", ollamaCloudUsage.Start, ollamaCloudUsage.Stop),
+		internalHealthComponent,
 	}
 	return newRoleLifecycle(runtime.RoleScheduler, manifest)
 }

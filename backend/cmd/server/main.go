@@ -216,6 +216,7 @@ func runMainServer(role runtime.Role) error {
 	if err := app.Lifecycle.Start(context.Background(), role); err != nil {
 		return fmt.Errorf("start application lifecycle: %w", err)
 	}
+	app.Health.MarkStarted()
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
@@ -223,8 +224,15 @@ func runMainServer(role runtime.Role) error {
 	<-quit
 
 	log.Println("Shutting down server...")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	app.Health.BeginDrain()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.Server.ShutdownTimeoutSeconds)*time.Second)
 	defer cancel()
+	if delay := time.Duration(cfg.Server.ReadinessDrainSeconds) * time.Second; delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+		}
+	}
 
 	if err := app.Lifecycle.Stop(ctx); err != nil {
 		log.Printf("Application shutdown failed: %v", err)
