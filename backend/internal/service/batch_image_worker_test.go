@@ -56,19 +56,20 @@ func TestBatchImageWorker_RequeuesOnProcessorError(t *testing.T) {
 	require.Empty(t, queue.acked)
 }
 
-func TestBatchImageWorker_RequeuesWhenJobLockNotAcquired(t *testing.T) {
-	queue := newFakeBatchImageQueue("imgbatch_worker_locked")
-	queue.lockAcquired = false
-	processor := &fakeBatchImageProcessor{}
-	worker := NewBatchImageWorker(queue, processor, BatchImageWorkerOptions{LockConflictDelay: 3 * time.Second})
+func TestBatchImageWorker_ClaimLossCancelsProcessingWithoutQueueTransition(t *testing.T) {
+	queue := newFakeBatchImageQueue("imgbatch_worker_claim_lost")
+	queue.heartbeatErr = ErrBatchImageClaimLost
+	processor := &blockingBatchImageProcessor{started: make(chan struct{})}
+	worker := NewBatchImageWorker(queue, processor, BatchImageWorkerOptions{
+		JobLockTTL:       3 * time.Second,
+		StaleActiveAfter: 3 * time.Second,
+	})
 
-	// 锁冲突必须按冲突延迟重新入队；直接丢弃会让 job 滞留 active zset，
-	// 要等 StaleActiveAfter（默认 10 分钟）才被恢复。
-	require.NoError(t, worker.RunOnce(context.Background()))
-	require.Empty(t, processor.processed)
-	require.Len(t, queue.requeued, 1)
-	require.Equal(t, 3*time.Second, queue.requeued[0].delay)
+	err := worker.RunOnce(context.Background())
+	require.ErrorIs(t, err, ErrBatchImageClaimLost)
 	require.Empty(t, queue.acked)
+	require.Empty(t, queue.requeued)
+	require.Equal(t, 1, queue.releaseCount)
 }
 
 func TestNewBatchImageWorkerOptionsFromConfig_UsesFiniteReserveTimeout(t *testing.T) {
@@ -80,6 +81,7 @@ func TestNewBatchImageWorkerOptionsFromConfig_UsesFiniteReserveTimeout(t *testin
 type fakeBatchImageQueue struct {
 	reserved     ReservedBatchImageJob
 	lockAcquired bool
+	heartbeatErr error
 	acked        []string
 	requeued     []fakeBatchImageRequeue
 	releaseCount int
@@ -91,10 +93,10 @@ type fakeBatchImageRequeue struct {
 }
 
 func newFakeBatchImageQueue(batchID string) *fakeBatchImageQueue {
-	return &fakeBatchImageQueue{
-		reserved:     ReservedBatchImageJob{BatchID: batchID},
-		lockAcquired: true,
-	}
+	queue := &fakeBatchImageQueue{lockAcquired: true}
+	lock := fakeBatchImageLock{claim: "worker-claim", release: func() { queue.releaseCount++ }}
+	queue.reserved = ReservedBatchImageJob{BatchID: batchID, Claim: lock.Claim(), Lock: lock}
+	return queue
 }
 
 func (q *fakeBatchImageQueue) Enqueue(context.Context, string) error {
@@ -105,18 +107,18 @@ func (q *fakeBatchImageQueue) Reserve(context.Context, time.Duration) (ReservedB
 	return q.reserved, nil
 }
 
-func (q *fakeBatchImageQueue) RequeueAfter(_ context.Context, batchID string, delay time.Duration) error {
-	q.requeued = append(q.requeued, fakeBatchImageRequeue{batchID: batchID, delay: delay})
+func (q *fakeBatchImageQueue) RequeueAfter(_ context.Context, reserved ReservedBatchImageJob, delay time.Duration) error {
+	q.requeued = append(q.requeued, fakeBatchImageRequeue{batchID: reserved.BatchID, delay: delay})
 	return nil
 }
 
-func (q *fakeBatchImageQueue) Ack(_ context.Context, batchID string) error {
-	q.acked = append(q.acked, batchID)
+func (q *fakeBatchImageQueue) Ack(_ context.Context, reserved ReservedBatchImageJob) error {
+	q.acked = append(q.acked, reserved.BatchID)
 	return nil
 }
 
-func (q *fakeBatchImageQueue) Heartbeat(context.Context, string) error {
-	return nil
+func (q *fakeBatchImageQueue) Heartbeat(context.Context, ReservedBatchImageJob) error {
+	return q.heartbeatErr
 }
 
 func (q *fakeBatchImageQueue) MoveDueDelayedToReady(context.Context, int) (int, error) {
@@ -131,11 +133,16 @@ func (q *fakeBatchImageQueue) TryAcquireJobLock(context.Context, string, time.Du
 	if !q.lockAcquired {
 		return nil, false, nil
 	}
-	return fakeBatchImageLock{release: func() { q.releaseCount++ }}, true, nil
+	return fakeBatchImageLock{claim: "worker-claim", release: func() { q.releaseCount++ }}, true, nil
 }
 
 type fakeBatchImageLock struct {
+	claim   string
 	release func()
+}
+
+func (l fakeBatchImageLock) Claim() string {
+	return l.claim
 }
 
 func (l fakeBatchImageLock) Release(context.Context) error {
@@ -154,4 +161,14 @@ type fakeBatchImageProcessor struct {
 func (p *fakeBatchImageProcessor) Process(_ context.Context, batchID string) (BatchImageProcessResult, error) {
 	p.processed = append(p.processed, batchID)
 	return p.result, p.err
+}
+
+type blockingBatchImageProcessor struct {
+	started chan struct{}
+}
+
+func (p *blockingBatchImageProcessor) Process(ctx context.Context, _ string) (BatchImageProcessResult, error) {
+	close(p.started)
+	<-ctx.Done()
+	return BatchImageProcessResult{}, ctx.Err()
 }

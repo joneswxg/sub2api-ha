@@ -142,17 +142,9 @@ func (w *BatchImageWorker) RunOnce(ctx context.Context) error {
 		return err
 	}
 
-	lock, ok, err := w.queue.TryAcquireJobLock(ctx, reserved.BatchID, w.opts.JobLockTTL)
-	if err != nil {
-		if requeueErr := w.queue.RequeueAfter(ctx, reserved.BatchID, w.opts.LockConflictDelay); requeueErr != nil {
-			return requeueErr
-		}
-		return err
-	}
-	if !ok {
-		// 锁被其他实例持有：按冲突延迟重新入队。直接丢弃会让 job 滞留在
-		// active zset，最早要等 StaleActiveAfter 才被恢复，造成分钟级停摆。
-		return w.queue.RequeueAfter(ctx, reserved.BatchID, w.opts.LockConflictDelay)
+	lock := reserved.Lock
+	if lock == nil || reserved.Claim == "" {
+		return ErrBatchImageClaimLost
 	}
 	defer func() {
 		_ = lock.Release(ctx)
@@ -160,28 +152,36 @@ func (w *BatchImageWorker) RunOnce(ctx context.Context) error {
 
 	// 处理期间持续心跳：刷新 active zset 时间戳防止 stale 恢复把在处理的
 	// job 重投给其他 worker，并对支持续期的锁实现延长锁 TTL。
+	jobCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	claimLost := make(chan struct{}, 1)
 	hbStop := make(chan struct{})
 	hbDone := make(chan struct{})
-	go w.runJobHeartbeat(ctx, reserved.BatchID, lock, hbStop, hbDone)
+	go w.runJobHeartbeat(jobCtx, reserved, lock, cancel, claimLost, hbStop, hbDone)
 
-	result, err := w.processor.Process(ctx, reserved.BatchID)
+	result, err := w.processor.Process(jobCtx, reserved.BatchID)
 	close(hbStop)
 	<-hbDone
+	select {
+	case <-claimLost:
+		return ErrBatchImageClaimLost
+	default:
+	}
 	if err != nil {
 		logger.L().Warn("batch_image.worker_process_failed",
 			zap.String("batch_id", reserved.BatchID),
 			zap.Error(err),
 		)
-		return w.queue.RequeueAfter(ctx, reserved.BatchID, w.opts.ErrorRetryDelay)
+		return w.queue.RequeueAfter(ctx, reserved, w.opts.ErrorRetryDelay)
 	}
 	if result.Terminal {
-		return w.queue.Ack(ctx, reserved.BatchID)
+		return w.queue.Ack(ctx, reserved)
 	}
 	delay := result.RequeueAfter
 	if delay <= 0 {
 		delay = w.opts.DefaultRequeueDelay
 	}
-	return w.queue.RequeueAfter(ctx, reserved.BatchID, delay)
+	return w.queue.RequeueAfter(ctx, reserved, delay)
 }
 
 // BatchImageJobLockRefresher 是可选的锁续期能力；由具体锁实现按需提供。
@@ -201,8 +201,15 @@ func (w *BatchImageWorker) heartbeatInterval() time.Duration {
 	return interval
 }
 
-func (w *BatchImageWorker) runJobHeartbeat(ctx context.Context, batchID string, lock BatchImageJobLock, stop <-chan struct{}, done chan<- struct{}) {
+func (w *BatchImageWorker) runJobHeartbeat(ctx context.Context, reserved ReservedBatchImageJob, lock BatchImageJobLock, cancel context.CancelFunc, claimLost chan<- struct{}, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
+	markClaimLost := func() {
+		select {
+		case claimLost <- struct{}{}:
+			cancel()
+		default:
+		}
+	}
 	ticker := time.NewTicker(w.heartbeatInterval())
 	defer ticker.Stop()
 	for {
@@ -212,18 +219,26 @@ func (w *BatchImageWorker) runJobHeartbeat(ctx context.Context, batchID string, 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := w.queue.Heartbeat(ctx, batchID); err != nil && ctx.Err() == nil {
+			if err := w.queue.Heartbeat(ctx, reserved); err != nil && ctx.Err() == nil {
 				logger.L().Warn("batch_image.worker_heartbeat_failed",
-					zap.String("batch_id", batchID),
+					zap.String("batch_id", reserved.BatchID),
 					zap.Error(err),
 				)
+				if errors.Is(err, ErrBatchImageClaimLost) {
+					markClaimLost()
+					return
+				}
 			}
 			if refresher, ok := lock.(BatchImageJobLockRefresher); ok {
 				if err := refresher.Refresh(ctx, w.opts.JobLockTTL); err != nil && ctx.Err() == nil {
 					logger.L().Warn("batch_image.worker_lock_refresh_failed",
-						zap.String("batch_id", batchID),
+						zap.String("batch_id", reserved.BatchID),
 						zap.Error(err),
 					)
+					if errors.Is(err, ErrBatchImageClaimLost) {
+						markClaimLost()
+						return
+					}
 				}
 			}
 		}

@@ -36,12 +36,19 @@ return #jobs
 `)
 
 var batchImageRecoverStaleActiveScript = redis.NewScript(`
-local jobs = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1], "LIMIT", 0, ARGV[2])
+local jobs = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1])
+local moved = 0
 for _, job in ipairs(jobs) do
-  redis.call("ZREM", KEYS[1], job)
-  redis.call("LPUSH", KEYS[2], job)
+  if moved >= tonumber(ARGV[2]) then
+    break
+  end
+  if not redis.call("GET", ARGV[3] .. job) then
+    redis.call("ZREM", KEYS[1], job)
+    redis.call("LPUSH", KEYS[2], job)
+    moved = moved + 1
+  end
 end
-return #jobs
+return moved
 `)
 
 var batchImageReleaseLockScript = redis.NewScript(`
@@ -58,13 +65,59 @@ end
 return 0
 `)
 
-// batchImageReserveScript 原子地从 ready 弹出并写入 active zset。
-// BRPop + ZAdd 两步方案在两步之间进程崩溃时 job 会脱离所有队列结构，
-// 且 inflight 去重键（默认 7 天）会挡住所有重新入队。
+var batchImageRequeueScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+if not redis.call("ZSCORE", KEYS[2], ARGV[2]) then
+  return 0
+end
+redis.call("ZREM", KEYS[2], ARGV[2])
+redis.call("ZREM", KEYS[3], ARGV[2])
+if tonumber(ARGV[3]) <= 0 then
+  redis.call("LPUSH", KEYS[4], ARGV[2])
+else
+  redis.call("ZADD", KEYS[3], ARGV[3], ARGV[2])
+end
+redis.call("DEL", KEYS[1])
+return 1
+`)
+
+var batchImageAckScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+if not redis.call("ZSCORE", KEYS[2], ARGV[2]) then
+  return 0
+end
+redis.call("ZREM", KEYS[2], ARGV[2])
+redis.call("ZREM", KEYS[3], ARGV[2])
+redis.call("DEL", KEYS[4])
+redis.call("DEL", KEYS[1])
+return 1
+`)
+
+var batchImageHeartbeatScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+if not redis.call("ZSCORE", KEYS[2], ARGV[3]) then
+  return 0
+end
+redis.call("ZADD", KEYS[2], ARGV[2], ARGV[3])
+return 1
+`)
+
+// batchImageReserveScript atomically claims a ready job by acquiring its owner lock
+// before recording it as active. A worker that cannot obtain the lock leaves the job ready.
 var batchImageReserveScript = redis.NewScript(`
 local job = redis.call("RPOP", KEYS[1])
 if not job then
   return nil
+end
+if not redis.call("SET", ARGV[2] .. job, ARGV[3], "NX", "PX", ARGV[4]) then
+  redis.call("LPUSH", KEYS[1], job)
+  return ""
 end
 redis.call("ZADD", KEYS[2], ARGV[1], job)
 return job
@@ -181,9 +234,10 @@ func (q *batchImageQueue) Enqueue(ctx context.Context, batchID string) error {
 func (q *batchImageQueue) Reserve(ctx context.Context, blockTimeout time.Duration) (service.ReservedBatchImageJob, error) {
 	deadline := time.Now().Add(blockTimeout)
 	for {
-		batchID, err := q.reserveOnce(ctx)
+		batchID, token, err := q.reserveOnce(ctx)
 		if err == nil {
-			return service.ReservedBatchImageJob{BatchID: batchID}, nil
+			lock := &batchImageRedisJobLock{rdb: q.rdb, key: q.lockKey(batchID), token: token}
+			return service.ReservedBatchImageJob{BatchID: batchID, Claim: token, Lock: lock}, nil
 		}
 		if !errors.Is(err, service.ErrBatchImageQueueEmpty) {
 			return service.ReservedBatchImageJob{}, err
@@ -206,67 +260,84 @@ func (q *batchImageQueue) Reserve(ctx context.Context, blockTimeout time.Duratio
 	}
 }
 
-func (q *batchImageQueue) reserveOnce(ctx context.Context) (string, error) {
-	raw, err := batchImageReserveScript.Run(ctx, q.rdb, []string{q.readyKey, q.activeKey}, time.Now().UnixMilli()).Result()
+func (q *batchImageQueue) reserveOnce(ctx context.Context) (string, string, error) {
+	token, err := newBatchImageLockToken()
+	if err != nil {
+		return "", "", err
+	}
+	raw, err := batchImageReserveScript.Run(ctx, q.rdb, []string{q.readyKey, q.activeKey}, time.Now().UnixMilli(), q.lockPrefix, token, q.lockTTL.Milliseconds()).Result()
 	if errors.Is(err, redis.Nil) {
-		return "", service.ErrBatchImageQueueEmpty
+		return "", "", service.ErrBatchImageQueueEmpty
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	batchID, ok := raw.(string)
-	if !ok || !service.IsValidBatchImageID(batchID) {
-		// 非法 payload 已被脚本写入 active，必须移除，否则 stale 恢复会把它
-		// 无限重投回 ready。
-		if ok && batchID != "" {
-			_ = q.rdb.ZRem(ctx, q.activeKey, batchID).Err()
-		}
-		return "", service.ErrInvalidBatchImageQueuePayload
+	if !ok || batchID == "" {
+		return "", "", service.ErrBatchImageQueueEmpty
 	}
-	return batchID, nil
+	if !service.IsValidBatchImageID(batchID) {
+		_ = q.rdb.ZRem(ctx, q.activeKey, batchID).Err()
+		_ = q.rdb.Del(ctx, q.lockKey(batchID)).Err()
+		return "", "", service.ErrInvalidBatchImageQueuePayload
+	}
+	return batchID, token, nil
 }
 
-func (q *batchImageQueue) RequeueAfter(ctx context.Context, batchID string, delay time.Duration) error {
-	if !service.IsValidBatchImageID(batchID) {
-		return service.ErrInvalidBatchImageQueuePayload
+func (q *batchImageQueue) RequeueAfter(ctx context.Context, reserved service.ReservedBatchImageJob, delay time.Duration) error {
+	if err := validateBatchImageClaim(reserved); err != nil {
+		return err
 	}
-	pipe := q.rdb.TxPipeline()
-	pipe.ZRem(ctx, q.activeKey, batchID)
-	pipe.ZRem(ctx, q.delayedKey, batchID)
-	if delay <= 0 {
-		pipe.LPush(ctx, q.readyKey, batchID)
-	} else {
-		pipe.ZAdd(ctx, q.delayedKey, redis.Z{
-			Score:  float64(time.Now().Add(delay).UnixMilli()),
-			Member: batchID,
-		})
+
+	due := int64(0)
+	if delay > 0 {
+		due = time.Now().Add(delay).UnixMilli()
 	}
-	_, err := pipe.Exec(ctx)
-	return err
+	applied, err := batchImageRequeueScript.Run(ctx, q.rdb,
+		[]string{q.lockKey(reserved.BatchID), q.activeKey, q.delayedKey, q.readyKey},
+		reserved.Claim, reserved.BatchID, due,
+	).Int()
+	if err != nil {
+		return err
+	}
+	if applied == 0 {
+		return service.ErrBatchImageClaimLost
+	}
+	return nil
 }
 
-func (q *batchImageQueue) Ack(ctx context.Context, batchID string) error {
-	if !service.IsValidBatchImageID(batchID) {
-		return service.ErrInvalidBatchImageQueuePayload
+func (q *batchImageQueue) Ack(ctx context.Context, reserved service.ReservedBatchImageJob) error {
+	if err := validateBatchImageClaim(reserved); err != nil {
+		return err
 	}
-	pipe := q.rdb.TxPipeline()
-	pipe.ZRem(ctx, q.activeKey, batchID)
-	pipe.ZRem(ctx, q.delayedKey, batchID)
-	pipe.Del(ctx, q.inflightKey(batchID))
-	_, err := pipe.Exec(ctx)
-	return err
+	applied, err := batchImageAckScript.Run(ctx, q.rdb,
+		[]string{q.lockKey(reserved.BatchID), q.activeKey, q.delayedKey, q.inflightKey(reserved.BatchID)},
+		reserved.Claim, reserved.BatchID,
+	).Int()
+	if err != nil {
+		return err
+	}
+	if applied == 0 {
+		return service.ErrBatchImageClaimLost
+	}
+	return nil
 }
 
-func (q *batchImageQueue) Heartbeat(ctx context.Context, batchID string) error {
-	if !service.IsValidBatchImageID(batchID) {
-		return service.ErrInvalidBatchImageQueuePayload
+func (q *batchImageQueue) Heartbeat(ctx context.Context, reserved service.ReservedBatchImageJob) error {
+	if err := validateBatchImageClaim(reserved); err != nil {
+		return err
 	}
-	// XX：只刷新已存在的 active 成员。无条件 ZAdd 会在 Ack/Requeue 之后的
-	// 竞态心跳里把幽灵成员塞回 active zset。
-	return q.rdb.ZAddXX(ctx, q.activeKey, redis.Z{
-		Score:  float64(time.Now().UnixMilli()),
-		Member: batchID,
-	}).Err()
+	applied, err := batchImageHeartbeatScript.Run(ctx, q.rdb,
+		[]string{q.lockKey(reserved.BatchID), q.activeKey},
+		reserved.Claim, time.Now().UnixMilli(), reserved.BatchID,
+	).Int()
+	if err != nil {
+		return err
+	}
+	if applied == 0 {
+		return service.ErrBatchImageClaimLost
+	}
+	return nil
 }
 
 func (q *batchImageQueue) MoveDueDelayedToReady(ctx context.Context, limit int) (int, error) {
@@ -284,7 +355,7 @@ func (q *batchImageQueue) RecoverStaleActive(ctx context.Context, staleAfter tim
 		limit = 100
 	}
 	cutoff := time.Now().Add(-staleAfter).UnixMilli()
-	return batchImageRecoverStaleActiveScript.Run(ctx, q.rdb, []string{q.activeKey, q.readyKey}, cutoff, limit).Int()
+	return batchImageRecoverStaleActiveScript.Run(ctx, q.rdb, []string{q.activeKey, q.readyKey}, cutoff, limit, q.lockPrefix).Int()
 }
 
 func (q *batchImageQueue) TryAcquireJobLock(ctx context.Context, batchID string, ttl time.Duration) (service.BatchImageJobLock, bool, error) {
@@ -309,6 +380,13 @@ func (q *batchImageQueue) TryAcquireJobLock(ctx context.Context, batchID string,
 	return &batchImageRedisJobLock{rdb: q.rdb, key: key, token: token}, true, nil
 }
 
+func validateBatchImageClaim(reserved service.ReservedBatchImageJob) error {
+	if !service.IsValidBatchImageID(reserved.BatchID) || reserved.Claim == "" {
+		return service.ErrInvalidBatchImageQueuePayload
+	}
+	return nil
+}
+
 func (q *batchImageQueue) inflightKey(batchID string) string {
 	return q.inflightPrefix + batchID
 }
@@ -323,11 +401,25 @@ type batchImageRedisJobLock struct {
 	token string
 }
 
+func (l *batchImageRedisJobLock) Claim() string {
+	if l == nil {
+		return ""
+	}
+	return l.token
+}
+
 func (l *batchImageRedisJobLock) Release(ctx context.Context) error {
 	if l == nil || l.rdb == nil || l.key == "" || l.token == "" {
 		return nil
 	}
-	return batchImageReleaseLockScript.Run(ctx, l.rdb, []string{l.key}, l.token).Err()
+	applied, err := batchImageReleaseLockScript.Run(ctx, l.rdb, []string{l.key}, l.token).Int()
+	if err != nil {
+		return err
+	}
+	if applied == 0 {
+		return service.ErrBatchImageClaimLost
+	}
+	return nil
 }
 
 // Refresh 在仍持有锁（token 匹配）时续期 TTL，供长处理任务的心跳调用。
@@ -338,7 +430,14 @@ func (l *batchImageRedisJobLock) Refresh(ctx context.Context, ttl time.Duration)
 	if ttl <= 0 {
 		ttl = defaultBatchImageJobLockTTL
 	}
-	return batchImageRefreshLockScript.Run(ctx, l.rdb, []string{l.key}, l.token, ttl.Milliseconds()).Err()
+	applied, err := batchImageRefreshLockScript.Run(ctx, l.rdb, []string{l.key}, l.token, ttl.Milliseconds()).Int()
+	if err != nil {
+		return err
+	}
+	if applied == 0 {
+		return service.ErrBatchImageClaimLost
+	}
+	return nil
 }
 
 var _ service.BatchImageJobLockRefresher = (*batchImageRedisJobLock)(nil)

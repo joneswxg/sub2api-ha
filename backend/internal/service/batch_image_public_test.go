@@ -868,15 +868,15 @@ func (q *publicBatchImageQueue) Reserve(context.Context, time.Duration) (Reserve
 	return ReservedBatchImageJob{}, ErrBatchImageQueueEmpty
 }
 
-func (q *publicBatchImageQueue) RequeueAfter(context.Context, string, time.Duration) error {
+func (q *publicBatchImageQueue) RequeueAfter(context.Context, ReservedBatchImageJob, time.Duration) error {
 	return nil
 }
 
-func (q *publicBatchImageQueue) Ack(context.Context, string) error {
+func (q *publicBatchImageQueue) Ack(context.Context, ReservedBatchImageJob) error {
 	return nil
 }
 
-func (q *publicBatchImageQueue) Heartbeat(context.Context, string) error {
+func (q *publicBatchImageQueue) Heartbeat(context.Context, ReservedBatchImageJob) error {
 	return nil
 }
 
