@@ -62,15 +62,15 @@ func (q *blockingBatchImageRuntimeQueue) Reserve(ctx context.Context, _ time.Dur
 	return ReservedBatchImageJob{}, ctx.Err()
 }
 
-func (q *blockingBatchImageRuntimeQueue) RequeueAfter(context.Context, string, time.Duration) error {
+func (q *blockingBatchImageRuntimeQueue) RequeueAfter(context.Context, ReservedBatchImageJob, time.Duration) error {
 	return nil
 }
 
-func (q *blockingBatchImageRuntimeQueue) Ack(context.Context, string) error {
+func (q *blockingBatchImageRuntimeQueue) Ack(context.Context, ReservedBatchImageJob) error {
 	return nil
 }
 
-func (q *blockingBatchImageRuntimeQueue) Heartbeat(context.Context, string) error {
+func (q *blockingBatchImageRuntimeQueue) Heartbeat(context.Context, ReservedBatchImageJob) error {
 	return nil
 }
 
